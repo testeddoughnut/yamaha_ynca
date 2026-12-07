@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
+from homeassistant.helpers.selector import SerialPortSelector
 import pytest
 
 from custom_components import yamaha_ynca
@@ -17,12 +18,67 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 
+@pytest.fixture(autouse=True)
+def mock_usb_component(hass: HomeAssistant) -> None:
+    """Mock the USB component to prevent setup failures."""
+    hass.config.components.add("usb")
+
+
+def _get_suggested_values(data_schema: object) -> dict[str, object]:
+    schema = getattr(data_schema, "schema", {})
+    return {
+        key.schema: key.description["suggested_value"]
+        for key in schema
+        if getattr(key, "description", None) and "suggested_value" in key.description
+    }
+
+
 async def test_menu_form(hass: HomeAssistant) -> None:
     """Test we get the menu form when initialized by user."""
     result = await hass.config_entries.flow.async_init(
         yamaha_ynca.DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
     assert result["type"] == FlowResultType.MENU
+
+
+async def test_serial_connect(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(
+        yamaha_ynca.DOMAIN, context={"source": "serial"}
+    )
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] is None
+    assert isinstance(
+        result["data_schema"].schema[yamaha_ynca.const.CONF_SERIAL_URL],
+        SerialPortSelector,
+    )
+
+    with (
+        patch(
+            "ynca.YncaApi.connection_check",
+            return_value=ynca.YncaConnectionCheckResult("ModelName", ["MAIN"]),
+        ) as mock_setup,
+        patch(
+            "custom_components.yamaha_ynca.async_setup_entry",
+            return_value=True,
+        ) as mock_setup_entry,
+    ):
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                yamaha_ynca.const.CONF_SERIAL_URL: "/dev/ttyUSB0",
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result2["type"] == FlowResultType.CREATE_ENTRY
+    assert result2["title"] == "ModelName"
+    assert result2["data"] == {
+        yamaha_ynca.const.CONF_SERIAL_URL: "/dev/ttyUSB0",
+        yamaha_ynca.const.DATA_ZONES: ["MAIN"],
+        yamaha_ynca.const.DATA_MODELNAME: "ModelName",
+    }
+    assert len(mock_setup.mock_calls) == 1
+    assert len(mock_setup_entry.mock_calls) == 1
 
 
 async def test_network_connect(hass: HomeAssistant) -> None:
@@ -83,6 +139,7 @@ async def test_advanced_connect(hass: HomeAssistant) -> None:
     )
     assert result["type"] == FlowResultType.FORM
     assert result["errors"] is None
+    assert result["data_schema"].schema[yamaha_ynca.const.CONF_SERIAL_URL] is str
 
     with (
         patch(
@@ -164,6 +221,9 @@ async def test_connection_error(hass: HomeAssistant) -> None:
 
     assert result2["type"] == FlowResultType.FORM
     assert result2["errors"] == {"base": "connection_error"}
+    assert _get_suggested_values(result2["data_schema"]) == {
+        yamaha_ynca.const.CONF_SERIAL_URL: "SerialUrl"
+    }
 
 
 async def test_connection_failed(hass: HomeAssistant) -> None:
@@ -221,7 +281,7 @@ async def test_reconfigure_serial(hass: HomeAssistant, mock_ynca: Mock) -> None:
     )
     assert result["type"] == FlowResultType.MENU
 
-    # Select network for this test
+    # Select serial for this test
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
         user_input={"next_step_id": "serial"},
@@ -229,6 +289,9 @@ async def test_reconfigure_serial(hass: HomeAssistant, mock_ynca: Mock) -> None:
 
     assert result["type"] == FlowResultType.FORM
     assert result["errors"] is None
+    assert _get_suggested_values(result["data_schema"]) == {
+        yamaha_ynca.const.CONF_SERIAL_URL: "old_serial_port"
+    }
 
     with (
         patch(
@@ -282,6 +345,10 @@ async def test_reconfigure_network(hass: HomeAssistant, mock_ynca: Mock) -> None
 
     assert result["type"] == FlowResultType.FORM
     assert result["errors"] is None
+    assert _get_suggested_values(result["data_schema"]) == {
+        yamaha_ynca.const.CONF_HOST: "old_hostname_or_ipaddress",
+        yamaha_ynca.const.CONF_PORT: 12345,
+    }
 
     with (
         patch(
@@ -309,6 +376,64 @@ async def test_reconfigure_network(hass: HomeAssistant, mock_ynca: Mock) -> None
     assert (
         integration.entry.data[yamaha_ynca.const.CONF_SERIAL_URL]
         == "socket://hostname_or_ipaddress:44444"
+    )
+    assert result2["type"] == FlowResultType.ABORT
+    assert result2["reason"] == "reconfigure_successful"
+
+
+async def test_reconfigure_advanced(hass: HomeAssistant, mock_ynca: Mock) -> None:
+    integration = await setup_integration(
+        hass, mock_ynca, serial_url="rfc2217://old_host:1234"
+    )
+
+    # Flow goes to menu with connection options
+    result = await hass.config_entries.flow.async_init(
+        yamaha_ynca.DOMAIN,
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": integration.entry.entry_id,
+        },
+    )
+    assert result["type"] == FlowResultType.MENU
+
+    # Select advanced for this test
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={"next_step_id": "advanced"},
+    )
+
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] is None
+    assert result["data_schema"].schema[yamaha_ynca.const.CONF_SERIAL_URL] is str
+    assert _get_suggested_values(result["data_schema"]) == {
+        yamaha_ynca.const.CONF_SERIAL_URL: "rfc2217://old_host:1234"
+    }
+
+    with (
+        patch(
+            "ynca.YncaApi.connection_check",
+            return_value=ynca.YncaConnectionCheckResult("ModelName", ["ZONE3"]),
+        ) as mock_setup,
+        patch(
+            "custom_components.yamaha_ynca.async_setup_entry",
+            return_value=True,
+        ) as mock_setup_entry,
+    ):
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                yamaha_ynca.const.CONF_SERIAL_URL: "rfc2217://new_host:5678",
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert len(mock_setup.mock_calls) == 1
+    assert len(mock_setup_entry.mock_calls) == 1
+
+    # Entry got updated and flow is aborted (as intended)
+    assert (
+        integration.entry.data[yamaha_ynca.const.CONF_SERIAL_URL]
+        == "rfc2217://new_host:5678"
     )
     assert result2["type"] == FlowResultType.ABORT
     assert result2["reason"] == "reconfigure_successful"

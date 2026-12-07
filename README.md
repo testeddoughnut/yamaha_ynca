@@ -724,7 +724,7 @@ During configuration provide the following information depending on your connect
 ### Serial
 
 **Serial port**
-: Serial port device name e.g. /dev/ttyUSB0
+: Select the serial port the receiver is connected to (local USB/serial ports and ESPHome serial proxies are listed automatically), or enter a custom path e.g. `/dev/ttyUSB0`.
 
 ### Network connection
 

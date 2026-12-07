@@ -12,6 +12,7 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.selector import SerialPortSelector
 import probatio
 
 import ynca
@@ -32,41 +33,35 @@ STEP_ID_NETWORK = "network"
 STEP_ID_ADVANCED = "advanced"
 SERIALX_URL_HANDLERS_LINK = "https://puddly.github.io/serialx"
 
+SERIAL_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_SERIAL_URL): SerialPortSelector(),
+    }
+)
 
-def get_serial_url_schema(user_input: dict[str, Any]) -> probatio.Schema:
-    return probatio.Schema(
-        {
-            probatio.Required(
-                CONF_SERIAL_URL,
-                default=user_input.get(CONF_SERIAL_URL, probatio.UNDEFINED),
-            ): str
-        }
-    )
+NETWORK_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_HOST): str,
+        probatio.Required(CONF_PORT, default=50000): int,
+    }
+)
 
-
-def get_network_schema(user_input: dict[str, Any]) -> probatio.Schema:
-    return probatio.Schema(
-        {
-            probatio.Required(
-                CONF_HOST, default=user_input.get(CONF_HOST, probatio.UNDEFINED)
-            ): str,
-            probatio.Required(CONF_PORT, default=user_input.get(CONF_PORT, 50000)): int,
-        }
-    )
+ADVANCED_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_SERIAL_URL): str,
+    }
+)
 
 
 async def validate_input(
-    hass: HomeAssistant, data: dict[str, Any]
+    hass: HomeAssistant, serial_url: str
 ) -> ynca.YncaConnectionCheckResult:
-    """Validate if the user input allows us to connect.
+    """Validate if the user input allows us to connect."""
 
-    Data has the keys from STEP_USER_DATA_SCHEMA with values provided by the user.
-    """
+    def validate_connection(url: str) -> ynca.YncaConnectionCheckResult:
+        return ynca.YncaApi(url).connection_check()
 
-    def validate_connection(serial_url: str) -> ynca.YncaConnectionCheckResult:
-        return ynca.YncaApi(serial_url).connection_check()
-
-    return await hass.async_add_executor_job(validate_connection, data[CONF_SERIAL_URL])
+    return await hass.async_add_executor_job(validate_connection, serial_url)
 
 
 class YamahaYncaConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -94,13 +89,13 @@ class YamahaYncaConfigFlow(ConfigFlow, domain=DOMAIN):
         self,
         step_id: str,
         data_schema: probatio.Schema,
-        user_input: dict[str, Any],
+        serial_url: str,
     ) -> ConfigFlowResult:
-        self._async_abort_entries_match({CONF_SERIAL_URL: user_input[CONF_SERIAL_URL]})
+        self._async_abort_entries_match({CONF_SERIAL_URL: serial_url})
 
         errors = {}
         try:
-            check_result = await validate_input(self.hass, user_input)
+            check_result = await validate_input(self.hass, serial_url)
         except ynca.YncaConnectionError as e:
             LOGGER.exception("Connection error during connection check: %s", e)
             errors["base"] = "connection_error"
@@ -112,7 +107,7 @@ class YamahaYncaConfigFlow(ConfigFlow, domain=DOMAIN):
             errors["base"] = "unknown"
         else:
             data = {
-                CONF_SERIAL_URL: user_input[CONF_SERIAL_URL],
+                CONF_SERIAL_URL: serial_url,
                 DATA_MODELNAME: check_result.modelname,
                 DATA_ZONES: check_result.zones,
             }
@@ -142,29 +137,31 @@ class YamahaYncaConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         if user_input is None:
-            serial_url = None
+            suggested_values: dict[str, Any] = {}
             if self.source == SOURCE_RECONFIGURE:
                 reconfigure_entry = self._get_reconfigure_entry()
                 serial_url = reconfigure_entry.data.get(CONF_SERIAL_URL)
+                if serial_url and not serial_url.startswith("socket://"):
+                    suggested_values[CONF_SERIAL_URL] = serial_url
 
             return self.async_show_form(
                 step_id=STEP_ID_SERIAL,
-                data_schema=get_serial_url_schema(
-                    {CONF_SERIAL_URL: serial_url}
-                    if serial_url and not serial_url.startswith("socket://")
-                    else {}
+                data_schema=self.add_suggested_values_to_schema(
+                    SERIAL_SCHEMA, suggested_values
                 ),
             )
 
         return await self.async_try_connect(
-            STEP_ID_SERIAL, get_serial_url_schema(user_input), user_input
+            STEP_ID_SERIAL,
+            self.add_suggested_values_to_schema(SERIAL_SCHEMA, user_input),
+            user_input[CONF_SERIAL_URL],
         )
 
     async def async_step_network(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         if user_input is None:
-            data = {}
+            suggested_values: dict[str, Any] = {}
             if self.source == SOURCE_RECONFIGURE:
                 reconfigure_entry = self._get_reconfigure_entry()
                 # Get HOST and PORT from socket://HOST:PORT
@@ -172,34 +169,36 @@ class YamahaYncaConfigFlow(ConfigFlow, domain=DOMAIN):
                     r"socket://(?P<host>.+):(?P<port>\d+)",
                     reconfigure_entry.data[CONF_SERIAL_URL],
                 ):
-                    data[CONF_HOST] = m.group("host")
-                    data[CONF_PORT] = int(m.group("port"))
+                    suggested_values[CONF_HOST] = m.group("host")
+                    suggested_values[CONF_PORT] = int(m.group("port"))
 
             return self.async_show_form(
-                step_id=STEP_ID_NETWORK, data_schema=get_network_schema(data)
+                step_id=STEP_ID_NETWORK,
+                data_schema=self.add_suggested_values_to_schema(
+                    NETWORK_SCHEMA, suggested_values
+                ),
             )
 
-        connection_data = {
-            CONF_SERIAL_URL: f"socket://{user_input[CONF_HOST]}:{user_input[CONF_PORT]}"
-        }
         return await self.async_try_connect(
-            STEP_ID_NETWORK, get_network_schema(user_input), connection_data
+            STEP_ID_NETWORK,
+            self.add_suggested_values_to_schema(NETWORK_SCHEMA, user_input),
+            f"socket://{user_input[CONF_HOST]}:{user_input[CONF_PORT]}",
         )
 
     async def async_step_advanced(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         if user_input is None:
+            suggested_values: dict[str, Any] = {}
+            if self.source == SOURCE_RECONFIGURE:
+                reconfigure_entry = self._get_reconfigure_entry()
+                if serial_url := reconfigure_entry.data.get(CONF_SERIAL_URL):
+                    suggested_values[CONF_SERIAL_URL] = serial_url
+
             return self.async_show_form(
                 step_id=STEP_ID_ADVANCED,
-                data_schema=get_serial_url_schema(
-                    {
-                        CONF_SERIAL_URL: self._get_reconfigure_entry().data.get(
-                            CONF_SERIAL_URL
-                        )
-                    }
-                    if self.source == SOURCE_RECONFIGURE
-                    else {}
+                data_schema=self.add_suggested_values_to_schema(
+                    ADVANCED_SCHEMA, suggested_values
                 ),
                 description_placeholders={
                     "serialx_url_handlers_link": SERIALX_URL_HANDLERS_LINK
@@ -207,7 +206,9 @@ class YamahaYncaConfigFlow(ConfigFlow, domain=DOMAIN):
             )
 
         return await self.async_try_connect(
-            STEP_ID_ADVANCED, get_serial_url_schema(user_input), user_input
+            STEP_ID_ADVANCED,
+            self.add_suggested_values_to_schema(ADVANCED_SCHEMA, user_input),
+            user_input[CONF_SERIAL_URL],
         )
 
     async def async_step_reconfigure(

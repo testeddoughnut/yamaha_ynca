@@ -265,6 +265,7 @@ async def setup_integration(
         api=mock_ynca,
         initialization_events=[],
     )
+    hass.config.components.add("usb")
     entry.add_to_hass(hass)
 
     on_disconnect = None

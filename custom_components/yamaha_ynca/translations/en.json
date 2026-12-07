@@ -12,7 +12,10 @@
       "serial": {
         "title": "Serial connection",
         "data": {
-          "serial_url": "Serial port e.g. /dev/ttyUSB0"
+          "serial_url": "Serial port"
+        },
+        "data_description": {
+          "serial_url": "Serial port the receiver is connected to. Local USB/serial ports and ESPHome serial proxies are listed automatically."
         }
       },
       "network": {
